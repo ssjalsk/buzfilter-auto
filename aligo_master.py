@@ -1283,8 +1283,110 @@ def _beta_check(content, char_count, keywords):
         issues.append("키워드 누락: " + ", ".join(miss))
     return issues
 
+# [2026-12-03] 작성 AI 선택 준비 — claude 경로는 기존과 동일, gpt 는 연결 방식(대표님 결정) 확정 전까지 호출하지 않음
+BETA_PROVIDERS = {"claude": "Claude (기본)", "gpt": "ChatGPT 리뷰 프로젝트 (시험)"}
+
+# [2026-12-03] ChatGPT 「버즈스트림 리뷰」 프로젝트 접수 서버 연결 (로컬 시험용 — 운영 자격증명 미등록)
+GPT_INBOX_HOST = "https://buzz-review-inbox.duskyredwood12.chatgpt.site"
+GPT_IMG_MAX_ONE, GPT_IMG_MAX_N, GPT_IMG_MAX_TOTAL = 2 * 1024 * 1024, 8, 4 * 1024 * 1024
+
+def _gpt_inbox_cfg():
+    """(호스트, Site 토큰, 앱 토큰) — 비밀값 누락 시 None"""
+    try:
+        site, app = st.secrets["BUZZ_REVIEW_SITE_TOKEN"], st.secrets["BUZZ_REVIEW_APP_TOKEN"]
+    except Exception:
+        site, app = os.environ.get("BUZZ_REVIEW_SITE_TOKEN"), os.environ.get("BUZZ_REVIEW_APP_TOKEN")
+    if not site or not app:
+        return None
+    host = os.environ.get("BUZZ_REVIEW_HOST_OVERRIDE") or GPT_INBOX_HOST   # 로컬 모의 서버 시험용
+    return host.rstrip("/"), site, app
+
+def _gpt_headers(cfg, req_key):
+    return {"OAI-Sites-Authorization": f"Bearer {cfg[1]}", "Authorization": f"Bearer {cfg[2]}",
+            "X-BuzzStream-Request-Key": req_key, "Content-Type": "application/json"}
+
+def _gpt_req_key(session_key, request_id):
+    import hmac
+    return hmac.digest(session_key, request_id.encode("ascii"), "sha256").hex()
+
+def _gpt_shrink_images(files):
+    """업로드 사진 → [{media_type, data}] (1장 2MiB·8장·합계 4MiB). 못 맞추면 (None, 원인)"""
+    from PIL import Image
+    if len(files) > GPT_IMG_MAX_N:
+        return None, f"사진은 최대 {GPT_IMG_MAX_N}장까지 보낼 수 있습니다 (현재 {len(files)}장)."
+    out, total = [], 0
+    per_cap = min(GPT_IMG_MAX_ONE, GPT_IMG_MAX_TOTAL // max(len(files), 1))
+    for f in files:
+        f.seek(0); raw = f.read()
+        ext = f.name.split(".")[-1].lower()
+        mt = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp"}.get(ext, "image/jpeg")
+        if len(raw) > per_cap:
+            img = Image.open(io.BytesIO(raw)); img.load()
+            if img.mode not in ("RGB", "L"):
+                bg = Image.new("RGB", img.size, "white")
+                bg.paste(img, mask=img.split()[-1] if img.mode in ("RGBA", "LA") else None)
+                img = bg
+            raw, mt = None, "image/jpeg"
+            for long_side in (2400, 2000, 1600, 1280):          # 글자 읽힘 유지: 긴 변 1280px 아래로는 줄이지 않음
+                im2 = img.copy(); im2.thumbnail((long_side, long_side))
+                for q in (88, 80, 72):
+                    b = io.BytesIO(); im2.save(b, "JPEG", quality=q, optimize=True)
+                    if b.tell() <= per_cap:
+                        raw = b.getvalue(); break
+                if raw:
+                    break
+            if raw is None:
+                return None, f"'{f.name}' 사진을 글자가 읽히는 크기로 줄여도 {per_cap // 1024}KB를 넘습니다. 사진 장수를 줄여 주세요."
+        total += len(raw)
+        out.append({"media_type": mt, "data": base64.b64encode(raw).decode("ascii")})
+    if total > GPT_IMG_MAX_TOTAL:
+        return None, "사진 합계가 4MB를 넘습니다. 사진 장수를 줄여 주세요."
+    return out, ""
+
+def _gpt_submit(cfg, session_key, payload):
+    rid = payload["request_id"]
+    r = requests.post(f"{cfg[0]}/api/requests", json=payload, headers=_gpt_headers(cfg, _gpt_req_key(session_key, rid)), timeout=30)
+    if r.status_code >= 300:
+        raise RuntimeError(f"접수 서버 응답 {r.status_code}")
+    return True
+
+def _gpt_poll(cfg, session_key, rid):
+    r = requests.get(f"{cfg[0]}/api/requests/{rid}", headers=_gpt_headers(cfg, _gpt_req_key(session_key, rid)), timeout=20)
+    if r.status_code >= 300:
+        raise RuntimeError(f"접수 서버 응답 {r.status_code}")
+    return r.json()
+
+def _gpt_to_reviews(resp, plan):
+    """완료 응답 검사(묶음 수·건수·번호·빈 글) → ([{"num","content","chars"}], 오류)"""
+    groups = sorted(resp.get("groups") or [], key=lambda g: g.get("group", 0))
+    if len(groups) != len(plan):
+        return None, f"묶음 수가 다릅니다 (요청 {len(plan)}묶음, 받은 {len(groups)}묶음)"
+    out, off = [], 0
+    for gi, (g, (cnt, chars)) in enumerate(zip(groups, plan), 1):
+        if g.get("group") != gi:
+            return None, f"{gi}번째 묶음 번호가 맞지 않습니다"
+        revs = sorted(g.get("reviews") or [], key=lambda x: x.get("number", 0))
+        if len(revs) != cnt:
+            return None, f"{gi}묶음 건수가 다릅니다 (요청 {cnt}개, 받은 {len(revs)}개)"
+        if [x.get("number") for x in revs] != list(range(1, cnt + 1)):
+            return None, f"{gi}묶음 리뷰 번호가 1~{cnt} 순서가 아닙니다"
+        for x in revs:
+            t = str(x.get("text") or "").strip()
+            if not t:
+                return None, f"{gi}묶음 {x.get('number')}번 리뷰가 비어 있습니다"
+            off += 1
+            out.append({"num": off, "content": t, "chars": chars})
+    return out, ""
+
+def _beta_llm(client, prompt, max_tokens, provider="claude"):
+    """베타 리뷰 생성·수정 공통 호출 → 응답 텍스트"""
+    if provider == "claude":
+        resp = client.messages.create(model="claude-sonnet-4-6", max_tokens=max_tokens, messages=[{"role": "user", "content": prompt}])
+        return resp.content[0].text.strip()
+    raise RuntimeError("ChatGPT 결과의 AI 수정은 아직 지원하지 않습니다. 직접 고치거나 작성 AI를 Claude로 바꿔 수정해 주세요.")
+
 def generate_reviews_beta(client, product_info, selling_points, worker_request, keywords,
-                          review_count, char_count, image_description="", progress_callback=None):
+                          review_count, char_count, image_description="", progress_callback=None, provider="claude"):
     BATCH = 20
     rules = _beta_rules(char_count, keywords, selling_points, worker_request)
     img = f"\n[제품 이미지 분석]\n{image_description}\n" if image_description else ""
@@ -1303,20 +1405,19 @@ def generate_reviews_beta(client, product_info, selling_points, worker_request, 
 [출력 형식]
 - {s + 1}번부터 {e}번까지 정확히 {e - s}개.
 - 각 리뷰는 "번호." 한 줄, 다음 줄부터 리뷰 내용. 설명·부연 없이 리뷰만 출력."""
-        resp = client.messages.create(model="claude-sonnet-4-6", max_tokens=8000, messages=[{"role": "user", "content": prompt}])
-        out.extend(parse_generated_reviews(resp.content[0].text.strip()))
+        out.extend(parse_generated_reviews(_beta_llm(client, prompt, 8000, provider)))
         if progress_callback:
             progress_callback(bi + 1, len(batches), len(out))
     # 규칙 위반(글자수·키워드) 리뷰만 1회 다시 쓰기
     bad = [(n, c) for n, c in out if _beta_check(c, char_count, keywords)]
     if bad:
         fixed = revise_reviews_beta(client, bad, "규칙(특히 글자수 범위와 필수 키워드)에 맞게 다시 써 주세요.",
-                                    product_info, rules, issues={n: _beta_check(c, char_count, keywords) for n, c in bad})
+                                    product_info, rules, issues={n: _beta_check(c, char_count, keywords) for n, c in bad}, provider=provider)
         fx = dict(fixed)
         out = [(n, fx.get(n, c)) for n, c in out]
     return out
 
-def revise_reviews_beta(client, targets, instruction, product_info, rules, issues=None):
+def revise_reviews_beta(client, targets, instruction, product_info, rules, issues=None, provider="claude"):
     """targets: [(번호, 내용)] — 이 리뷰들만 요청대로 수정해서 [(번호, 새 내용)] 반환"""
     body = "\n\n".join(f"{n}.\n{c}" + (f"\n(문제: {' / '.join(issues[n])})" if issues and n in issues else "") for n, c in targets)
     prompt = f"""아래 리뷰들만 수정 요청에 맞게 고쳐라. 요청과 관계없는 부분은 최대한 그대로 둔다.
@@ -1328,8 +1429,7 @@ def revise_reviews_beta(client, targets, instruction, product_info, rules, issue
 [수정할 리뷰]
 {body}
 [출력 형식] 같은 번호를 유지해서 "번호." 한 줄 다음 줄부터 수정된 리뷰만. 설명 없이."""
-    resp = client.messages.create(model="claude-sonnet-4-6", max_tokens=6000, messages=[{"role": "user", "content": prompt}])
-    got = dict(parse_generated_reviews(resp.content[0].text.strip()))
+    got = dict(parse_generated_reviews(_beta_llm(client, prompt, 6000, provider)))
     return [(n, got.get(n, c)) for n, c in targets]
 
 
@@ -2813,11 +2913,46 @@ elif menu == "🧪 리뷰생성 베타버전":
         st.rerun()
     _plan = [(ss_.get(f"bt_rc_{r['id']}", 10), ss_.get(f"bt_cc_{r['id']}", 150)) for r in ss_.bt_rows]
     st.caption("💡 " + " + ".join(f"{n}개×{c}자" for n, c in _plan) + f" = 총 {sum(n for n, _ in _plan)}개")
+    bt_provider = st.radio("✍️ 작성 AI", options=list(BETA_PROVIDERS), format_func=BETA_PROVIDERS.get, horizontal=True, key="bt_provider")
+    _gcfg = _gpt_inbox_cfg() if bt_provider == "gpt" else None
+    if bt_provider == "gpt":
+        if _gcfg:
+            st.info("📨 ChatGPT 「버즈스트림 리뷰」 프로젝트로 접수합니다. 작성이 끝나면 STEP 3에 결과가 들어옵니다. 사진은 필요하면 자동으로 줄여서 보냅니다.")
+        else:
+            st.warning("⚙️ 설정 필요: ChatGPT 리뷰 접수 서버 인증 값이 등록되지 않았습니다. 관리자에게 문의해 주세요.")
+    ss_.setdefault("bt_gpt_key", os.urandom(32))          # 이용자 세션별 요청 확인 키
+
+    def _bt_gpt_send(payload):
+        ss_.bt_gpt_job = {"status": "pending", "payload": payload, "msg": "", "polled": 0.0,
+                          "plan": [(s["count"], s["target_chars"]) for s in payload["settings"]]}   # 전송 전에 입력 사본 보관
+        try:
+            _gpt_submit(_gcfg or _gpt_inbox_cfg(), ss_.bt_gpt_key, payload)
+            return True
+        except Exception as _e:
+            ss_.bt_gpt_job.update(status="failed", msg=f"접수 실패: {_e}")
+            return False
 
     bt_keywords = _beta_keywords(bt_kw_text)
     if st.button("🚀 리뷰 생성 시작", type="primary", use_container_width=True, key="bt_go"):
         if not bt_info.strip():
             st.error("❌ 제품 정보를 입력해주세요!")
+        elif bt_provider == "gpt":
+            _job0 = ss_.get("bt_gpt_job")
+            if not _gcfg:
+                st.warning("⚙️ 설정 필요: ChatGPT 리뷰 접수 서버 인증 값이 등록되지 않았습니다.")
+            elif _job0 and _job0["status"] == "pending":
+                st.warning("⏳ 이미 접수된 요청을 ChatGPT가 작성 중입니다. 아래에서 상태를 확인해 주세요.")
+            else:
+                _gimgs, _why = _gpt_shrink_images(list(bt_images or []))
+                if _gimgs is None:
+                    st.error(f"❌ 사진 문제: {_why}")
+                else:
+                    import uuid
+                    _payload = {"request_id": uuid.uuid4().hex, "product": bt_info, "selling_points": bt_points,
+                                "instructions": bt_request, "keywords": [str(k) for k in bt_keywords],
+                                "settings": [{"count": int(n), "target_chars": int(c)} for n, c in _plan], "images": _gimgs}
+                    if _bt_gpt_send(_payload):
+                        st.success("📨 접수했습니다. ChatGPT가 작성하는 동안 아래에서 상태를 확인해 주세요.")
         else:
             try:
                 _cl = get_anthropic_client()
@@ -2833,7 +2968,8 @@ elif menu == "🧪 리뷰생성 베타버전":
                 for _si, (_n, _c) in enumerate(_plan):
                     _stt.text(f"🚀 설정 {_si + 1}/{len(_plan)} — {_n}개 × {_c}자 생성 중...")
                     _res = generate_reviews_beta(_cl, bt_info, bt_points, bt_request, bt_keywords, _n, _c, _img_desc,
-                        progress_callback=lambda b, tb, g, _s=_si: _bar.progress(min(int((_s + b / max(tb, 1)) / len(_plan) * 100), 99)))
+                        progress_callback=lambda b, tb, g, _s=_si: _bar.progress(min(int((_s + b / max(tb, 1)) / len(_plan) * 100), 99)),
+                    provider=bt_provider)
                     for _, _content in _res:
                         _off += 1
                         _all.append({"num": _off, "content": _content, "chars": _c})
@@ -2844,6 +2980,53 @@ elif menu == "🧪 리뷰생성 베타버전":
                 st.success(f"✅ 총 {len(_all)}개 생성 완료 (글자수·키워드 기준에 안 맞는 리뷰는 자동으로 한 번 더 고쳤습니다)")
             except Exception as _e:
                 st.error(f"❌ 생성 실패: {_e}")
+
+    # ChatGPT 접수 건 상태 — 화면이 다시 그려질 때 재접수하지 않고 상태만 조회
+    _job = ss_.get("bt_gpt_job")
+    if _job:
+        import time as _time
+        _rid = _job["payload"]["request_id"]
+        _gc2 = _gpt_inbox_cfg()
+        if _job["status"] == "pending" and _gc2 and _time.time() - _job["polled"] > 2:
+            _job["polled"] = _time.time()
+            try:
+                _resp = _gpt_poll(_gc2, ss_.bt_gpt_key, _rid)
+                _stt2 = _resp.get("status")
+                if _resp.get("request_id") != _rid:
+                    _job.update(status="failed", msg="접수 번호가 다른 응답을 받았습니다.")
+                elif _stt2 == "completed":
+                    _revs, _err = _gpt_to_reviews(_resp, _job["plan"])
+                    if _err:
+                        _job.update(status="failed", msg=f"받은 결과 검사 실패: {_err}")
+                    else:
+                        ss_.bt_reviews = _revs
+                        for _k in [k for k in ss_.keys() if str(k).startswith("bt_edit_")]:
+                            del ss_[_k]
+                        _job.update(status="done", msg=f"✅ ChatGPT 작성 결과 {len(_revs)}개를 불러왔습니다.")
+                elif _stt2 == "failed":
+                    _job.update(status="failed", msg="ChatGPT 작성이 실패했다고 응답했습니다.")
+                else:
+                    _job["msg"] = ""
+            except Exception as _e:
+                _job["msg"] = f"상태 확인 실패: {_e} — '상태 확인'을 다시 눌러 주세요."
+        if _job["status"] == "pending":
+            st.info(f"⏳ ChatGPT 작성 중 (접수 …{_rid[-6:]})" + (f"\n\n{_job['msg']}" if _job["msg"] else ""))
+            _p1, _p2 = st.columns(2)
+            if _p1.button("🔄 상태 확인", key="bt_gpt_poll", use_container_width=True):
+                _job["polled"] = 0.0; st.rerun()
+            if _p2.button("✖ 접수 취소", key="bt_gpt_cancel", use_container_width=True):
+                ss_.pop("bt_gpt_job", None); st.rerun()
+        elif _job["status"] == "failed":
+            st.error(f"❌ {_job['msg']}")
+            _f1, _f2 = st.columns(2)
+            if _f1.button("🔁 같은 내용으로 다시 시도", key="bt_gpt_retry", use_container_width=True):
+                import uuid
+                _again = dict(_job["payload"], request_id=uuid.uuid4().hex)
+                _bt_gpt_send(_again); st.rerun()
+            if _f2.button("닫기", key="bt_gpt_close", use_container_width=True):
+                ss_.pop("bt_gpt_job", None); st.rerun()
+        elif _job["status"] == "done":
+            st.success(_job["msg"]); ss_.pop("bt_gpt_job", None)
 
     if ss_.bt_reviews:
         st.markdown("---")
@@ -2872,7 +3055,7 @@ elif menu == "🧪 리뷰생성 베타버전":
                 for _ji, (_chars, _chunk) in enumerate(_jobs):
                     _tg = [(_r["num"], _bt_now(_r)) for _r in _chunk]
                     _new = revise_reviews_beta(_cl, _tg, _instr, bt_info, _beta_rules(_chars, bt_keywords, bt_points, bt_request),
-                                               issues={n: _beta_check(c, _chars, bt_keywords) for n, c in _tg})
+                                               issues={n: _beta_check(c, _chars, bt_keywords) for n, c in _tg}, provider=bt_provider)
                     _nd = dict(_new)
                     for _r in _chunk:
                         _r["content"] = _nd.get(_r["num"], _r["content"])
@@ -2907,7 +3090,8 @@ elif menu == "🧪 리뷰생성 베타버전":
                         for _k in _nums:
                             _by.setdefault(_cur[_k]["chars"], []).append((_k, _cur[_k]["content"]))
                         for _chars, _tg in _by.items():
-                            _new = revise_reviews_beta(_cl, _tg, bt_req, bt_info, _beta_rules(_chars, bt_keywords, bt_points, bt_request))
+                            _new = revise_reviews_beta(_cl, _tg, bt_req, bt_info, _beta_rules(_chars, bt_keywords, bt_points, bt_request),
+                                                       provider=bt_provider)
                             for _k, _c in _new:
                                 _cur[_k]["content"] = _c
                                 ss_[f"bt_edit_{_k}"] = _c
